@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/textproto"
@@ -186,5 +187,45 @@ func TestSMTPRefusals(t *testing.T) {
 	cfg.Username, cfg.From = "", ""
 	if err := NewSMTP(cfg).Send(t.Context(), testMsg); err == nil {
 		t.Error("sent without sender")
+	}
+}
+
+func TestSMTPUnknownTLSMode(t *testing.T) {
+	s := startFake(t, false, true)
+	cfg := s.config(t, TLSMode(42))
+	cfg.Username, cfg.Password = "u", "p"
+	for _, user := range []string{"", "u"} {
+		cfg.Username = user
+		if err := NewSMTP(cfg).Send(t.Context(), testMsg); err == nil || !strings.Contains(err.Error(), "TLS mode") {
+			t.Errorf("username %q: err = %v", user, err)
+		}
+	}
+	select {
+	case c := <-s.results:
+		t.Errorf("message delivered: %+v", c)
+	default:
+	}
+}
+
+// A server that never answers forces the context timeout to fire the
+// connection-closing callback while the implicit-TLS wrapper is in use.
+func TestSMTPImplicitTLSTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			defer c.Close()
+			io.Copy(io.Discard, c)
+		}
+	}()
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	var p int
+	fmt.Sscan(port, &p)
+	cfg := SMTPConfig{Host: host, Port: p, TLS: ImplicitTLS, From: "app@example.com", Timeout: 50 * time.Millisecond}
+	if err := NewSMTP(cfg).Send(t.Context(), testMsg); err == nil {
+		t.Error("send to a silent server succeeded")
 	}
 }

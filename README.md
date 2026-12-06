@@ -66,7 +66,7 @@ Reuse a `Sender` across goroutines. Keep the message's slices and attachment byt
 | Config field | Behavior |
 | --- | --- |
 | `Host`, `Port` | Set both explicitly. The TLS mode does not select a port. |
-| `TLS` | `mail.StartTLS` is the zero value and requires a successful upgrade (typically port 587). `mail.ImplicitTLS` starts with TLS (typically port 465). `mail.NoTLS` is for cleartext local relays such as Mailpit. |
+| `TLS` | `mail.StartTLS` is the zero value and requires a successful upgrade (typically port 587). `mail.ImplicitTLS` starts with TLS (typically port 465). `mail.NoTLS` is for cleartext local relays such as Mailpit. Any other value makes `Send` fail before connecting; it never falls back to cleartext. |
 | `Username`, `Password` | A non-empty username enables SMTP PLAIN authentication. `mail.NoTLS` rejects a non-empty username before connecting. |
 | `From` | Default sender address. Each send needs either this field or `Message.From`. |
 | `Timeout` | A zero duration defaults to 30 seconds. The SMTP exchange uses this limit or the caller's earlier context deadline. Cancellation closes the connection and may surface as an I/O error. |
@@ -98,9 +98,9 @@ func sendReceipt(ctx context.Context, recipient string) error {
 }
 ```
 
-- `sendgrid.New(apiKey string, opts ...sendgrid.Option) mail.Sender` uses the v3 Mail Send API. Set a verified sender via `sendgrid.WithFrom(from string)` or `Message.From`. Include at least one `To` address and a non-empty `Subject` even though shared validation allows either to be absent. [SendGrid Mail Send requirements](https://www.twilio.com/docs/sendgrid/api-reference/mail-send/errors)
+- `sendgrid.New(apiKey string, opts ...sendgrid.Option) mail.Sender` uses the v3 Mail Send API. Set a verified sender via `sendgrid.WithFrom(from string)` or `Message.From`. `Send` rejects an empty `To` or `Subject` locally, before calling the API, even though shared validation allows either to be absent. [SendGrid Mail Send requirements](https://www.twilio.com/docs/sendgrid/api-reference/mail-send/errors)
 - `sendgrid.WithHost(url string)` defaults to `https://api.sendgrid.com` when omitted or given an empty string. Pass a base URL without a trailing slash or API path, such as `https://api.eu.sendgrid.com` for EU regional subusers. The backend appends `/v3/mail/send`. [SendGrid API endpoints](https://www.twilio.com/docs/sendgrid/api-reference/mail-send)
-- `Send` passes the context to the HTTP request. Use a context deadline to bound the call. It returns an error for an empty API key, a missing sender, validation or transport failures, and non-2xx responses. Non-2xx errors include the HTTP status code and response body.
+- `Send` passes the context to the HTTP request. Use a context deadline to bound the call. It returns an error for an empty API key, a missing sender, an empty `To` or `Subject`, validation or transport failures, and non-2xx responses. Non-2xx errors include the HTTP status code and response body.
 
 ## Templates
 

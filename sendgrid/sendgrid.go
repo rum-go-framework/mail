@@ -5,6 +5,7 @@ package sendgrid
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	stdmail "net/mail"
 
@@ -71,6 +72,13 @@ func (s *sender) Send(ctx context.Context, m mail.Message) error {
 func toV3(m mail.Message) (*sgmail.SGMailV3, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
+	}
+	// The API rejects these with an opaque 400; fail locally instead.
+	if len(m.To) == 0 {
+		return nil, errors.New("sendgrid: no To recipient")
+	}
+	if m.Subject == "" {
+		return nil, errors.New("sendgrid: empty subject")
 	}
 	from, err := email(m.From)
 	if err != nil {

@@ -67,6 +67,12 @@ func (s smtpSender) Send(ctx context.Context, m Message) error {
 	if err != nil {
 		return err
 	}
+	switch cfg.TLS {
+	case StartTLS, ImplicitTLS, NoTLS:
+	default:
+		// An unknown mode must never degrade to clear text.
+		return fmt.Errorf("mail: unsupported TLS mode %d", cfg.TLS)
+	}
 	if cfg.Username != "" && cfg.TLS == NoTLS {
 		// PLAIN would put the password on the wire in clear text.
 		return errors.New("mail: SMTP auth requires TLS")
@@ -99,20 +105,23 @@ func (s smtpSender) deliver(ctx context.Context, from string, rcpts []string, ms
 
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("mail: dial %s: %w", addr, err)
 	}
-	defer conn.Close()
+	defer raw.Close()
 	// net/smtp has no context support: cancellation closes the connection,
-	// which unblocks whatever read or write is pending.
-	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	// which unblocks whatever read or write is pending. The callback captures
+	// raw, which is never reassigned, because it runs on another goroutine;
+	// closing it also tears down any TLS layer above it.
+	defer context.AfterFunc(ctx, func() { raw.Close() })()
 	if dl, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(dl)
+		raw.SetDeadline(dl)
 	}
 
+	conn := raw
 	if cfg.TLS == ImplicitTLS {
-		conn = tls.Client(conn, tlsCfg)
+		conn = tls.Client(raw, tlsCfg)
 	}
 	c, err := smtp.NewClient(conn, cfg.Host)
 	if err != nil {

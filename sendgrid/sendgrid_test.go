@@ -67,15 +67,26 @@ func TestSendErrors(t *testing.T) {
 		http.Error(w, `{"errors":["bad"]}`, http.StatusBadRequest)
 	}))
 	defer srv.Close()
-	m := mail.Message{From: "a@x.io", To: []string{"b@x.io"}, Text: "t"}
+	m := mail.Message{From: "a@x.io", To: []string{"b@x.io"}, Subject: "s", Text: "t"}
 	if err := New("key", WithHost(srv.URL)).Send(t.Context(), m); err == nil {
 		t.Error("non-2xx accepted")
 	}
 	if err := New("").Send(t.Context(), m); err == nil {
 		t.Error("empty key accepted")
 	}
-	if err := New("k").Send(t.Context(), mail.Message{To: []string{"b@x.io"}, Text: "t"}); err == nil {
+	if err := New("k").Send(t.Context(), mail.Message{To: []string{"b@x.io"}, Subject: "s", Text: "t"}); err == nil {
 		t.Error("missing sender accepted")
+	}
+	hit := false
+	never := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit = true }))
+	defer never.Close()
+	for name, bad := range map[string]mail.Message{
+		"no To":      {From: "a@x.io", Cc: []string{"c@x.io"}, Subject: "s", Text: "t"},
+		"no Subject": {From: "a@x.io", To: []string{"b@x.io"}, Text: "t"},
+	} {
+		if err := New("key", WithHost(never.URL)).Send(t.Context(), bad); err == nil || hit {
+			t.Errorf("%s: err = %v, API called = %v", name, err, hit)
+		}
 	}
 	m.Subject = "a\r\nBcc: x@x.io"
 	if err := New("k").Send(t.Context(), m); err == nil {
