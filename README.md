@@ -1,62 +1,143 @@
 # mail
 
-A small email interface for Go apps, with a stdlib-only core and heavy
-provider SDKs kept in submodules. The app depends on `mail.Sender` and picks
-a backend from its config.
+Use `mail.Sender` to send transactional email from a Go app through SMTP or SendGrid. The core uses only the standard library, and the SendGrid SDK lives in a separate module. Use a separate queue or campaign system if you need background delivery, retries, or mailing-list management.
+
+## Install
+
+Requires Go 1.25 or later.
+
+```sh
+go get github.com/rum-go-framework/mail
+```
+
+Install the SendGrid backend separately.
+
+```sh
+go get github.com/rum-go-framework/mail/sendgrid
+```
+
+## Send an email over SMTP
+
+Use your relay's host, port, and sender address. This example reads SMTP credentials from the environment and uses the default STARTTLS mode.
 
 ```go
-type Sender interface {
-	Send(ctx context.Context, m mail.Message) error
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+
+	"github.com/rum-go-framework/mail"
+)
+
+func main() {
+	sender := mail.NewSMTP(mail.SMTPConfig{
+		Host:     "smtp.example.com",
+		Port:     587,
+		Username: os.Getenv("SMTP_USERNAME"),
+		Password: os.Getenv("SMTP_PASSWORD"),
+		From:     "Billing <billing@example.com>",
+	})
+
+	if err := sender.Send(context.Background(), mail.Message{
+		To:      []string{"zoe@example.com"},
+		Subject: "Payment received",
+		Text:    "Thanks for your payment. Your receipt is available in your account.",
+	}); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-## Backends
+## Messages and senders
 
-| Backend | Module | Notes |
-|---|---|---|
-| `mail.NewSMTP(cfg)` | `github.com/rum-go-framework/mail` | `net/smtp`, STARTTLS required by default |
-| `mail.NewLog(logger)` | `github.com/rum-go-framework/mail` | dev/test: logs the message, sends nothing |
-| `sendgrid.New(apiKey)` | `github.com/rum-go-framework/mail/sendgrid` | official SendGrid SDK |
+- `Sender` exposes `Send(ctx context.Context, m Message) error`. Check the returned error on every call. A successful SMTP or SendGrid call means the relay or API accepted the message for processing.
+- `Message` needs at least one recipient across `To`, `Cc`, and `Bcc`, and at least one non-empty body in `Text` or `HTML`. When both bodies are present, they are sent as alternatives. Address fields accept one mailbox per string, optionally with a display name. `From` overrides the backend's default and `ReplyTo` is optional.
+- `Attachment` takes a `Filename`, a `ContentType` (defaults to `application/octet-stream`), and raw bytes in `Data`. The sending backends encode the bytes for you.
+- `Message.Validate() error` checks recipients, bodies, address syntax, and CR/LF in header fields, including attachment names and content types. It permits an empty `From` so the backend can supply one. Check `Send` for additional backend and delivery errors.
 
-SMTP: `TLS` is `StartTLS` (default, fails if the server does not offer it),
-`ImplicitTLS` (port 465) or `NoTLS` (local relays like Mailpit; credentials
-are refused in this mode, so PLAIN auth never travels in clear text).
-Messages are built as MIME `multipart/alternative` (+ `multipart/mixed` with
-attachments), non-ASCII headers are RFC 2047 encoded, and CR/LF in any header
-field (addresses, subject, reply-to, attachment name/type) is rejected.
-`Message.Validate` exposes the same checks to every backend.
+Reuse a `Sender` across goroutines. Keep the message's slices and attachment bytes unchanged until each call returns. The interface has no `Close` method.
+
+## SMTP
+
+`mail.NewSMTP(cfg mail.SMTPConfig) mail.Sender` opens and closes a fresh connection per send.
+
+| Config field | Behavior |
+| --- | --- |
+| `Host`, `Port` | Set both explicitly. The TLS mode does not select a port. |
+| `TLS` | `mail.StartTLS` is the zero value and requires a successful upgrade (typically port 587). `mail.ImplicitTLS` starts with TLS (typically port 465). `mail.NoTLS` is for cleartext local relays such as Mailpit. |
+| `Username`, `Password` | A non-empty username enables SMTP PLAIN authentication. `mail.NoTLS` rejects a non-empty username before connecting. |
+| `From` | Default sender address. Each send needs either this field or `Message.From`. |
+| `Timeout` | A zero duration defaults to 30 seconds. The SMTP exchange uses this limit or the caller's earlier context deadline. Cancellation closes the connection and may surface as an I/O error. |
+| `TLSConfig` | The default sets a minimum of TLS 1.2. A supplied `*tls.Config` replaces those settings and is cloned per send. An empty `ServerName` uses `Host`. Keep the supplied config immutable. |
+
+SMTP omits `Bcc` from message headers and includes those recipients in the envelope. It uses MIME `multipart/alternative` for two bodies and wraps the body and attachments in `multipart/mixed`. Non-ASCII subjects and address display names are RFC 2047 encoded. Use bare media types such as `text/plain` for attachment content types. `Send` reports invalid attachment content types and SMTP failures such as a failed TLS upgrade, authentication failure, or rejected recipient.
+
+## SendGrid
 
 ```go
-var s mail.Sender = mail.NewSMTP(mail.SMTPConfig{
-	Host: "smtp.example.com", Port: 587, Username: "u", Password: "p",
-	From: "App <noreply@example.com>",
-})
-err := s.Send(ctx, mail.Message{To: []string{"zoe@example.com"}, Subject: "Hi", Text: "Hello"})
+package notifications
+
+import (
+	"context"
+	"os"
+
+	"github.com/rum-go-framework/mail"
+	"github.com/rum-go-framework/mail/sendgrid"
+)
+
+func sendReceipt(ctx context.Context, recipient string) error {
+	sender := sendgrid.New(os.Getenv("SENDGRID_API_KEY"),
+		sendgrid.WithFrom("Billing <billing@example.com>"))
+	return sender.Send(ctx, mail.Message{
+		To:      []string{recipient},
+		Subject: "Payment received",
+		Text:    "Thanks for your payment. Your receipt is available in your account.",
+	})
+}
 ```
+
+- `sendgrid.New(apiKey string, opts ...sendgrid.Option) mail.Sender` uses the v3 Mail Send API. Set a verified sender via `sendgrid.WithFrom(from string)` or `Message.From`. Include at least one `To` address and a non-empty `Subject` even though shared validation allows either to be absent. [SendGrid Mail Send requirements](https://www.twilio.com/docs/sendgrid/api-reference/mail-send/errors)
+- `sendgrid.WithHost(url string)` defaults to `https://api.sendgrid.com` when omitted or given an empty string. Pass a base URL without a trailing slash or API path, such as `https://api.eu.sendgrid.com` for EU regional subusers. The backend appends `/v3/mail/send`. [SendGrid API endpoints](https://www.twilio.com/docs/sendgrid/api-reference/mail-send)
+- `Send` passes the context to the HTTP request. Use a context deadline to bound the call. It returns an error for an empty API key, a missing sender, validation or transport failures, and non-2xx responses. Non-2xx errors include the HTTP status code and response body.
 
 ## Templates
 
-The app supplies the files; `name.html` (html/template), `name.txt` and the
-optional `name.subject` (text/template) form one email. Files of a kind share
-one set, so layouts via `{{define}}` work.
+`mail.NewTemplates(fsys fs.FS, funcs map[string]any) (*mail.Templates, error)` parses application-owned templates from the root of `fsys`. For example, load files once at startup with `mail.NewTemplates(os.DirFS("templates"), nil)`. Use `fs.Sub` for a subdirectory of an `embed.FS`. The optional function map applies to both template sets.
+
+For a template named `welcome`, provide `welcome.html` (using `html/template`), `welcome.txt` (using `text/template`), or both. For the example below, put `Hello, {{.Name}}!` in `welcome.txt`. The optional `welcome.subject` uses `text/template` and is trimmed after rendering. HTML files share one template set, and text and subject files share another, so `{{define}}` names are shared within each set.
 
 ```go
-//go:embed templates
-var files embed.FS
+package notifications
 
-sub, _ := fs.Sub(files, "templates")
-tpl, err := mail.NewTemplates(sub, nil)
-subject, text, html, err := tpl.Render("welcome", data)
-err = s.Send(ctx, mail.Message{To: to, Subject: subject, Text: text, HTML: html})
+import "github.com/rum-go-framework/mail"
+
+func welcomeMessage(templates *mail.Templates, recipient, name string) (mail.Message, error) {
+	subject, text, html, err := templates.Render("welcome", struct{ Name string }{name})
+	if err != nil {
+		return mail.Message{}, err
+	}
+	return mail.Message{
+		To: []string{recipient}, Subject: subject, Text: text, HTML: html,
+	}, nil
+}
 ```
 
-Domain-specific mails (password reset content etc.) stay in the app.
+Reuse a `*mail.Templates` for concurrent renders. `Render(name string, data any) (subject, text, html string, err error)` returns an empty string for each missing part. If neither body template exists, check `errors.Is(err, mail.ErrTemplateNotFound)`. Handle parse and execution errors before sending. Supply a subject separately for SendGrid if the template has none.
 
-## Local development
+## Anti-patterns
 
-The `sendgrid` submodule requires `mail v0.0.0`; resolve it with a `go.work`
-that uses both `./mail` and `./mail/sendgrid`.
+| Avoid | Use instead |
+| --- | --- |
+| Putting `"a@example.com, b@example.com"` in one recipient entry | Use `[]string{"a@example.com", "b@example.com"}` so each entry parses as a single mailbox. |
+| Setting `mail.NoTLS` to get past a STARTTLS failure on an authenticated relay | Match the relay's port and TLS mode. Reserve `mail.NoTLS` for an unauthenticated local relay. |
+| Using `mail.NewLog(nil)` with production password-reset or sign-in emails | Use a delivery backend. The log sender writes bodies and recipient addresses, including `Bcc`, to the configured logger. |
+
+## Testing
+
+`mail.NewLog(logger *slog.Logger) mail.Sender` validates messages and logs them at info level without sending. Passing `nil` uses `slog.Default()`. Use it for local development and tests with fixture data. To assert on messages directly, implement `mail.Sender` with a test double. For HTTP request assertions, pass an `httptest.Server` URL to `sendgrid.WithHost`.
 
 ## License
 
-See LICENSE.
+See [LICENSE](./LICENSE).
